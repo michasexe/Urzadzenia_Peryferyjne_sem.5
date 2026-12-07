@@ -4,7 +4,7 @@ import datetime
 import os
 
 
-TYTUL_OKNA = "Studio kamery"
+TYTUL_OKNA = "Podgląd Kamery"
 SKROTY = (
     ("S", "Zapisz zdjecie"),
     ("V", "Nagraj / zatrzymaj"),
