@@ -10,14 +10,11 @@ from time import monotonic
 
 
 ROZDZIELCZOSCI = ((320, 240), (640, 480), (800, 600), (1280, 720), (1920, 1080))
-FORMATY = ("MJPG", "YUY2", "NV12")
-KODY_FORMATOW = tuple(cv2.VideoWriter_fourcc(*format_obrazu) for format_obrazu in FORMATY)
-FORMATY_FFMPEG = dict(zip(("mjpeg", "yuyv422", "nv12"), KODY_FORMATOW))
-FORMATY_FFMPEG["mjpg"] = FORMATY_FFMPEG["mjpeg"]
-FORMATY_FFMPEG["yuy2"] = FORMATY_FFMPEG["yuyv422"]
+YUY2 = cv2.VideoWriter_fourcc(*"YUY2")
+YUYV = cv2.VideoWriter_fourcc(*"YUYV")
 PODPOWIEDZI = (
     "P Foto | N Film | D Ruch | Q/Esc Wyjscie",
-    "R Rozdz. | C Format | E/T Eksp. | A Auto",
+    "R Rozdz. | E/T Ekspozycja | A Auto",
     "+/- lub G/H Zoom | J/K Jasn. | U/I Kontr.",
     "1/2 Czulosc -/+ | X Reset",
 )
@@ -40,14 +37,10 @@ def znajdz_urzadzenia(maks_indeks=5):
 
 
 def tryby_z_listy_ffmpeg(tekst):
-    """Odczytaj pary rozmiar/FPS z listy DirectShow wypisywanej przez FFmpeg."""
+    """Odczytaj rozdzielczości i FPS dostępne w YUY2."""
     tryby = {}
     for wiersz in tekst.splitlines():
-        format_strumienia = re.search(r"(?:pixel_format|vcodec)=(\w+)", wiersz)
-        if not format_strumienia:
-            continue
-        kod = FORMATY_FFMPEG.get(format_strumienia.group(1).lower())
-        if kod is None:
+        if not re.search(r"\bpixel_format=(?:yuyv422|yuy2)\b", wiersz, re.IGNORECASE):
             continue
         for w, h, fps in re.findall(r"\bs=(\d+)x(\d+)\s+fps=(\d+(?:\.\d+)?(?:/\d+)?)", wiersz):
             rozmiar = (int(w), int(h))
@@ -56,18 +49,18 @@ def tryby_z_listy_ffmpeg(tekst):
             except (ValueError, ZeroDivisionError):
                 continue
             if tempo > 0:
-                tryby[rozmiar, kod] = max(tempo, tryby.get((rozmiar, kod), 0))
-    return [(rozmiar, kod, fps) for (rozmiar, kod), fps in tryby.items()]
+                tryby[rozmiar] = max(tempo, tryby.get(rozmiar, 0))
+    return tryby
 
 
 def odczytaj_tryby_kamery(cam_id):
     if os.name != "nt":
-        return []
+        return {}
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg and os.path.isfile("ffmpeg.exe"):
         ffmpeg = os.path.abspath("ffmpeg.exe")
     if not ffmpeg:
-        return []
+        return {}
 
     def zapytaj(arg):
         wynik = subprocess.run(
@@ -100,17 +93,17 @@ def odczytaj_tryby_kamery(cam_id):
             elif alternatywna and urzadzenia and ostatnie_wideo:
                 urzadzenia[-1][1] = alternatywna.group(1)
         if cam_id >= len(urzadzenia):
-            return []
+            return {}
         nazwa, identyfikator = urzadzenia[cam_id]
         tekst = zapytaj(["-f", "dshow", "-list_options", "true", "-i", f"video={identyfikator}"])
     except (OSError, subprocess.TimeoutExpired):
-        return []
+        return {}
 
     tryby = tryby_z_listy_ffmpeg(tekst)
     if tryby:
-        print(f"Tryby zgłoszone przez FFmpeg dla: {nazwa}")
-        for (w, h), kod, fps in sorted(tryby):
-            print(f"  {w}x{h}  {podpis_formatu(kod)}  do {fps:g} kl./s")
+        print(f"Tryby YUY2 zgłoszone przez FFmpeg dla: {nazwa}")
+        for (w, h), fps in sorted(tryby.items()):
+            print(f"  {w}x{h}  do {fps:g} kl./s")
     return tryby
 
 
@@ -140,59 +133,41 @@ def policz_fps(znaczniki, teraz):
     return (len(znaczniki) - 1) / czas if czas >= 0.5 else None
 
 
-def kod_strumienia(cap):
-    kod = int(cap.get(cv2.CAP_PROP_FOURCC))
-    return 0 if kod in (0, -1) else kod & 0xFFFFFFFF
-
-
-def podpis_formatu(kod):
-    if kod == 0:
-        return "brak odczytu"
-    if kod == 0xE436EB7D:
-        return "RGB24"
-    znaki = "".join(chr((kod >> i) & 255) for i in (0, 8, 16, 24))
-    return znaki.strip() if znaki.isascii() and znaki.isprintable() else "inny format"
-
-
-def rozmiar_strumienia(cap):
-    if cap.isOpened():
+def rozmiar_yuy2(cap):
+    if cap.isOpened() and int(cap.get(cv2.CAP_PROP_FOURCC)) in (YUY2, YUYV):
         ret, klatka = cap.read()
         if ret and klatka is not None and klatka.size:
             return klatka.shape[1::-1]
     return None
 
 
-def otworz_tryb(cam_id, rozdzielczosc, kod, wymagaj_formatu=False, fps=None):
-    """Otwiera strumień po zmianie rozmiaru lub kodowania i sprawdza klatkę."""
+def otworz_yuy2(cam_id, rozdzielczosc, fps=None):
+    """Ustaw rozdzielczość i zaakceptuj wyłącznie klatkę ze strumienia YUY2."""
     w, h = rozdzielczosc
     wymiary = [(cv2.CAP_PROP_FRAME_WIDTH, w), (cv2.CAP_PROP_FRAME_HEIGHT, h)]
-    ustawienie_kodu = [(cv2.CAP_PROP_FOURCC, kod)] if kod else []
-    parametry = [wartosc for para in wymiary + ustawienie_kodu for wartosc in para]
-    if kod >= 2**31:
-        parametry[-1] -= 2**32
+    cztery_znaki = [(cv2.CAP_PROP_FOURCC, YUY2)]
+    parametry = [cv2.CAP_PROP_FRAME_WIDTH, w, cv2.CAP_PROP_FRAME_HEIGHT, h, cv2.CAP_PROP_FOURCC, YUY2]
 
     # Podanie kompletu przy otwieraniu pozwala negocjować oba parametry razem.
     if fps is None:
         cap = None
         try:
             cap = cv2.VideoCapture(cam_id, cv2.CAP_DSHOW, parametry)
-            if rozmiar_strumienia(cap) == rozdzielczosc and (not kod or kod_strumienia(cap) == kod):
-                return cap, rozdzielczosc
+            if rozmiar_yuy2(cap) == rozdzielczosc:
+                return cap
         except cv2.error:
             pass
         if cap is not None:
             cap.release()
 
     # W starszym DirectShow ustawienie rozmiaru może również zmienić FourCC.
-    kolejnosci = [wymiary + ustawienie_kodu]
-    if wymagaj_formatu and kod:
-        kolejnosci.append(ustawienie_kodu + wymiary)
+    kolejnosci = [wymiary + cztery_znaki, cztery_znaki + wymiary]
     # DirectShow przy zmianie FPS może ponownie otworzyć urządzenie.
     # FourCC również może zmienić ustawienia, więc sprawdzamy wynik po całej operacji.
     if fps is not None:
         tempo = [(cv2.CAP_PROP_FPS, fps)]
         kolejnosci = [tempo + ustawienia for ustawienia in kolejnosci]
-        kolejnosci.insert(1, wymiary + tempo + ustawienie_kodu)
+        kolejnosci.insert(1, wymiary + tempo + cztery_znaki)
     for ustawienia in kolejnosci:
         cap = None
         try:
@@ -200,58 +175,13 @@ def otworz_tryb(cam_id, rozdzielczosc, kod, wymagaj_formatu=False, fps=None):
             if cap.isOpened():
                 for parametr, wartosc in ustawienia:
                     cap.set(parametr, wartosc)
-                odebrany_rozmiar = rozmiar_strumienia(cap)
-                if odebrany_rozmiar is not None and (
-                    not wymagaj_formatu
-                    or (odebrany_rozmiar == rozdzielczosc and kod_strumienia(cap) == kod)
-                ):
-                    return cap, odebrany_rozmiar
+                if rozmiar_yuy2(cap) == rozdzielczosc:
+                    return cap
         except cv2.error:
             pass
         if cap is not None:
             cap.release()
-    return None, None
-
-
-def przelacz_format(cam_id, cap, rozdzielczosc, obecny_kod, tryby=()):
-    """Znajdź następny format potwierdzony klatką i odczytem FourCC."""
-    pozycja = KODY_FORMATOW.index(obecny_kod) if obecny_kod in KODY_FORMATOW else -1
-    nastepne_kody = KODY_FORMATOW[pozycja + 1:] + KODY_FORMATOW[:max(0, pozycja)]
-
-    if tryby:
-        cap.release()
-        kandydaci = [tryb for tryb in tryby if tryb[1] in nastepne_kody]
-        kandydaci.sort(key=lambda tryb: (tryb[0] != rozdzielczosc, nastepne_kody.index(tryb[1])))
-        return wyprobuj_tryby(cam_id, kandydaci)
-
-    # DirectShow może przełączyć kod bez ponownego otwierania na aktualnym rozmiarze.
-    try:
-        if nastepne_kody and cap.set(cv2.CAP_PROP_FOURCC, nastepne_kody[0]):
-            rozmiar = rozmiar_strumienia(cap)
-            if rozmiar is not None and kod_strumienia(cap) == nastepne_kody[0]:
-                return cap, rozmiar
-    except cv2.error:
-        pass
-    cap.release()
-
-    # Niektóre kamery udostępniają drugie kodowanie tylko w innym rozmiarze.
-    zapasowy_rozmiar = (1280, 720) if rozdzielczosc == (640, 480) else (640, 480)
-    for rozmiar in (rozdzielczosc, zapasowy_rozmiar):
-        for kod in nastepne_kody:
-            cap, odebrany_rozmiar = otworz_tryb(cam_id, rozmiar, kod, wymagaj_formatu=True)
-            if cap is not None:
-                return cap, odebrany_rozmiar
-    return None, None
-
-
-def wyprobuj_tryby(cam_id, tryby):
-    for rozmiar, kod, fps in tryby:
-        w, h = rozmiar
-        print(f"Żądany tryb: {w}x{h}  {podpis_formatu(kod)}  {fps:g} kl./s")
-        kamera, odebrany_rozmiar = otworz_tryb(cam_id, rozmiar, kod, wymagaj_formatu=True, fps=fps)
-        if kamera is not None:
-            return kamera, odebrany_rozmiar
-    return None, None
+    return None
 
 
 def nanies_podpowiedzi(obraz):
@@ -288,15 +218,27 @@ def uruchom_podglad():
 
     wybor = input(f"\nWybierz numer kamery (domyślnie {kamery[0][0]}): ").strip()
     cam_id = int(wybor) if wybor.isdigit() else kamery[0][0]
-    tryby = odczytaj_tryby_kamery(cam_id)
-    dostepne_rozmiary = sorted({tryb[0] for tryb in tryby}) or ROZDZIELCZOSCI
-    tempo_trybow = {(rozmiar, kod): fps for rozmiar, kod, fps in tryby}
+    tempo_trybow = odczytaj_tryby_kamery(cam_id)
+    dostepne_rozmiary = sorted(tempo_trybow) or ROZDZIELCZOSCI
 
 
     cap = cv2.VideoCapture(cam_id, cv2.CAP_DSHOW)
     if not cap.isOpened():
+        cap.release()
         print("Błąd otwarcia wybranej kamery.")
         return
+
+    if rozmiar_yuy2(cap) is None:
+        cap.release()
+        startowy_rozmiar = next(((w, h) for idx, w, h in kamery if idx == cam_id), (640, 480))
+        probowane_rozmiary = dict.fromkeys((startowy_rozmiar, *dostepne_rozmiary))
+        for rozmiar in probowane_rozmiary:
+            cap = otworz_yuy2(cam_id, rozmiar, tempo_trybow.get(rozmiar))
+            if cap is not None:
+                break
+        if cap is None:
+            print("Nie udało się uruchomić strumienia YUY2 z wybranej kamery.")
+            return
 
 
     # Katalog na zapisane pliki
@@ -310,7 +252,6 @@ def uruchom_podglad():
     zoom = 1.0
     kontrast = 1.0
     poprzednia_szara = None
-    kodowanie = kod_strumienia(cap)
     ekspozycja = opis_ekspozycji(cap)
     pozycja_rozdzielczosci = -1
     czulosc = 6
@@ -326,7 +267,6 @@ def uruchom_podglad():
     print("  [J / K] - Zmniejsz / Zwiększ jasność kamery")
     print("  [U / I] - Zmniejsz / Zwiększ kontrast cyfrowy")
     print("  [R] - Następna rozdzielczość kamery")
-    print(f"  [C] - Następne kodowanie strumienia ({', '.join(FORMATY)})")
     print("  [E / T] - Skróć / Wydłuż ekspozycję    [A] - Autoekspozycja")
     print("  [1 / 2] - Zmniejsz / Zwiększ czułość wykrywania ruchu")
     print("  [X] - Resetuj zoom, jasność i kontrast")
@@ -388,10 +328,10 @@ def uruchom_podglad():
         info = f"Zoom: {zoom:.1f}x | Ruch: {'ON' if tryb_ruch else 'OFF'} | Czulosc: {czulosc}/10"
         skala_info = 0.48 if w >= 400 else 0.38
         cv2.putText(obraz, info, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, skala_info, (255, 255, 0), 1)
-        tryb = f"{w}x{h} | OpenCV: {podpis_formatu(kodowanie)} | Eksp.: {ekspozycja}"
+        tryb = f"{w}x{h} | YUY2 | Eksp.: {ekspozycja}"
         cv2.putText(obraz, tryb, (10, 48), cv2.FONT_HERSHEY_SIMPLEX, skala_info, (255, 255, 0), 1)
         fps_wejsciowe = f"{fps:.1f}" if fps is not None else "pomiar..."
-        tempo_trybu = tempo_trybow.get(((w, h), kodowanie))
+        tempo_trybu = tempo_trybow.get((w, h))
         dane = f"FPS wej.: {fps_wejsciowe} | Kontr.: {kontrast:.1f}x"
         if tempo_trybu is not None:
             dane += f" | FFmpeg do: {tempo_trybu:g}"
@@ -471,56 +411,40 @@ def uruchom_podglad():
             kontrast = 1.0
             cap.set(cv2.CAP_PROP_BRIGHTNESS, 128)
             print("Zresetowano parametry obrazu.")
-        elif klawisz in ('r', 'c'):
+        elif klawisz == 'r':
             if nagrywanie:
                 print("Zatrzymaj nagrywanie klawiszem N przed zmianą trybu kamery.")
                 komunikat_trybu = "Najpierw zatrzymaj film [N]."
                 continue
             poprzedni_rozmiar = (w, h)
-            if klawisz == 'r':
-                if pozycja_rozdzielczosci == -1 and poprzedni_rozmiar in dostepne_rozmiary:
-                    pozycja_rozdzielczosci = dostepne_rozmiary.index(poprzedni_rozmiar)
-                pozycja_rozdzielczosci = (pozycja_rozdzielczosci + 1) % len(dostepne_rozmiary)
-                rozdzielczosc = dostepne_rozmiary[pozycja_rozdzielczosci]
-                cap.release()
-                if tryby:
-                    kandydaci = [tryb for tryb in tryby if tryb[0] == rozdzielczosc]
-                    kandydaci.sort(key=lambda tryb: tryb[1] != kodowanie)
-                    cap, rozmiar_klatki = wyprobuj_tryby(cam_id, kandydaci)
-                else:
-                    cap, rozmiar_klatki = otworz_tryb(cam_id, rozdzielczosc, kodowanie)
-            else:
-                rozdzielczosc = poprzedni_rozmiar
-                print("Sprawdzam inne kodowania dostępne dla kamery…")
-                cap, rozmiar_klatki = przelacz_format(cam_id, cap, rozdzielczosc, kodowanie, tryby)
+            if pozycja_rozdzielczosci == -1 and poprzedni_rozmiar in dostepne_rozmiary:
+                pozycja_rozdzielczosci = dostepne_rozmiary.index(poprzedni_rozmiar)
+            pozycja_rozdzielczosci = (pozycja_rozdzielczosci + 1) % len(dostepne_rozmiary)
+            rozdzielczosc = dostepne_rozmiary[pozycja_rozdzielczosci]
+            if rozdzielczosc == poprzedni_rozmiar:
+                komunikat_trybu = "Obecna rozdzielczosc YUY2."
+                continue
+            cap.release()
+            cap = otworz_yuy2(cam_id, rozdzielczosc, tempo_trybow.get(rozdzielczosc))
+            rozmiar_klatki = rozdzielczosc
 
             if cap is None:
-                if klawisz == 'c':
-                    komunikat_trybu = "Brak innego potwierdzonego formatu."
-                    print("Kamera nie potwierdziła innego formatu w sprawdzonych rozdzielczościach.")
-                else:
-                    komunikat_trybu = "Rozdzielczosc niedostepna."
-                print("Przywracam poprzedni lub domyślny strumień.")
-                stare_fps = tempo_trybow.get((poprzedni_rozmiar, kodowanie))
-                cap, rozmiar_klatki = otworz_tryb(cam_id, poprzedni_rozmiar, kodowanie, fps=stare_fps)
+                komunikat_trybu = "Rozdzielczosc niedostepna w YUY2."
+                print("Przywracam działający strumień YUY2.")
+                rozmiar_klatki = poprzedni_rozmiar
+                cap = otworz_yuy2(cam_id, poprzedni_rozmiar, tempo_trybow.get(poprzedni_rozmiar))
                 if cap is None:
                     cap = cv2.VideoCapture(cam_id, cv2.CAP_DSHOW)
-                    if not cap.isOpened():
-                        print("Nie udało się ponownie otworzyć kamery.")
+                    rozmiar_klatki = rozmiar_yuy2(cap)
+                    if rozmiar_klatki is None:
+                        print("Nie udało się ponownie uruchomić strumienia YUY2.")
                         break
-                    rozmiar_klatki = None  # Faktyczne wymiary pojawią się po odczycie klatki.
 
-            kodowanie = kod_strumienia(cap)
             ekspozycja = opis_ekspozycji(cap)
             poprzednia_szara = None
             czasy_klatek.clear()
-            if rozmiar_klatki is not None:
-                w_nowe, h_nowe = rozmiar_klatki
-                if klawisz == 'r' and rozmiar_klatki != rozdzielczosc and not komunikat_trybu:
-                    komunikat_trybu = "Kamera wybrala inny rozmiar."
-                if klawisz == 'c' and rozmiar_klatki != poprzedni_rozmiar and not komunikat_trybu:
-                    komunikat_trybu = "Nowy format wymagal innej rozdzielczosci."
-                print(f"Odbierany obraz: {w_nowe}x{h_nowe}, format według OpenCV: {podpis_formatu(kodowanie)}.")
+            w_nowe, h_nowe = rozmiar_klatki
+            print(f"Odbierany obraz: {w_nowe}x{h_nowe}, YUY2.")
         elif klawisz in ('e', 't'):
             poprzednia = cap.get(cv2.CAP_PROP_EXPOSURE)
             nowa = round(poprzednia) + (-1 if klawisz == 'e' else 1)
