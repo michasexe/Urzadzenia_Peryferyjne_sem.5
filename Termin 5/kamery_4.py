@@ -9,14 +9,14 @@ from fractions import Fraction
 from time import monotonic
 
 
-ROZDZIELCZOSCI = ((320, 240), (640, 480), (800, 600), (1280, 720), (1920, 1080))
+ROZDZIELCZOSCI = ((176, 144), (320, 240), (352, 288), (640, 480), (800, 600), (1280, 720), (1920, 1080))
 YUY2 = cv2.VideoWriter_fourcc(*"YUY2")
 YUYV = cv2.VideoWriter_fourcc(*"YUYV")
 PODPOWIEDZI = (
     "P Foto | N Film | D Ruch | Q/Esc Wyjscie",
     "R Rozdz. | E/T Ekspozycja | A Auto",
     "+/- lub G/H Zoom | J/K Jasn. | U/I Kontr.",
-    "1/2 Czulosc -/+ | X Reset",
+    "1/2 Czulosc | X Reset",
 )
 
 
